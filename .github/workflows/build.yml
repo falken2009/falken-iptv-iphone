@@ -40,7 +40,7 @@ jobs:
           zip -qr King365.ipa Payload
 
       - name: Mettre l'IPA à disposition
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: King365-ipa
           path: King365.ipa
+          archive: false   # le .ipa directement, sans zip a ouvrir sur l'iPhone
