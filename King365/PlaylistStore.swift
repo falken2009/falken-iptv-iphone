@@ -41,6 +41,9 @@ final class PlaylistStore: ObservableObject {
             .appendingPathComponent("channels.json")
     }
 
+    /// Accès depuis le lecteur (autre qualité, retour au début du programme)
+    static weak var shared: PlaylistStore?
+
     init() {
         sourceType = SourceType(rawValue: defaults.string(forKey: "sourceType") ?? "") ?? .m3u
         m3uURL = defaults.string(forKey: "m3uURL") ?? ""
@@ -61,6 +64,7 @@ final class PlaylistStore: ObservableObject {
             channels = cached
             rebuildIndex()
         }
+        Self.shared = self
     }
 
     /// Accès Xtream (films, séries, guide) quand cette source est choisie

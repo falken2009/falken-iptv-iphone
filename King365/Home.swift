@@ -75,10 +75,10 @@ struct HomeView: View {
                     Spacer(minLength: 6)
 
                     HStack(spacing: 18) {
-                        bigTile("TV EN DIRECT", size: big, .live) { LiveTVIcon() }
-                        bigTile("GUIDE", size: big, .guide) { GuideIcon() }
-                        bigTile("FILMS", size: big, .vod) { VODIcon() }
-                        bigTile("SÉRIES", size: big, .series) { SeriesIcon() }
+                        bigTile("TV EN DIRECT", size: big, .live) { EmojiIcon("📺") }
+                        bigTile("GUIDE", size: big, .guide) { EmojiIcon("🖥️") }
+                        bigTile("FILMS", size: big, .vod) { EmojiIcon("🎬") }
+                        bigTile("SÉRIES", size: big, .series) { EmojiIcon("▶️") }
                     }
 
                     HStack(spacing: 14) {
@@ -107,6 +107,9 @@ struct HomeView: View {
                     footer
                 }
                 .frame(maxWidth: .infinity)
+
+                // Fêtes : neige (décembre), cœurs (février), pétales (Pâques), chauves-souris (octobre)
+                FeteFall()
             }
         }
         .fullScreenCover(item: $section, onDismiss: refreshContinue) { section in
@@ -228,6 +231,11 @@ struct HomeView: View {
         .accessibilityLabel(label)
     }
 
+    /// Graine stable par tuile (le hashValue de Swift change à chaque lancement)
+    private static func seed(_ title: String) -> Int {
+        title.unicodeScalars.reduce(7) { ($0 &* 31 &+ Int($1.value)) & 0xFFFFFF }
+    }
+
     private func bigTile<Icon: View>(_ title: String, size: CGFloat, _ target: HomeSection,
                                      @ViewBuilder icon: () -> Icon) -> some View {
         Button {
@@ -243,6 +251,10 @@ struct HomeView: View {
             }
             .foregroundStyle(.white)
             .frame(width: size, height: size)
+            .background(alignment: .top) {
+                FeteDeco(seed: Self.seed(title))
+                    .clipShape(RoundedRectangle(cornerRadius: size * 0.1))
+            }
             .modifier(RedTileStyle(cornerRadius: size * 0.1, lineWidth: max(3, size * 0.022)))
         }
         .buttonStyle(TileButtonStyle())
@@ -262,6 +274,10 @@ struct HomeView: View {
             }
             .foregroundStyle(.white)
             .frame(width: size, height: size)
+            .background(alignment: .top) {
+                FeteDeco(seed: Self.seed(title), small: true)
+                    .clipShape(RoundedRectangle(cornerRadius: size * 0.12))
+            }
             .modifier(RedTileStyle(cornerRadius: size * 0.12, lineWidth: 2))
         }
         .buttonStyle(TileButtonStyle())

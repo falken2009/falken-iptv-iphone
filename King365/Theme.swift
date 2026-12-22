@@ -151,3 +151,17 @@ struct RotatingBackdrop: View {
             }
     }
 }
+
+/// Icône en couleur (émoji) des grandes tuiles de l'accueil, comme sur le Fire
+struct EmojiIcon: View {
+    let emoji: String
+    init(_ emoji: String) { self.emoji = emoji }
+
+    var body: some View {
+        GeometryReader { geo in
+            Text(emoji)
+                .font(.system(size: min(geo.size.width, geo.size.height) * 0.85))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+}

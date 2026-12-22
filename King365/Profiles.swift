@@ -18,7 +18,7 @@ enum KingTheme: String, CaseIterable, Identifiable {
 
     var main: Color {
         switch self {
-        case .red: return Color(red: 0.90, green: 0.04, blue: 0.08)
+        case .red: return Color(red: 0.557, green: 0.102, blue: 0.180)   // bordeaux, comme sur le Fire
         case .blue: return Color(red: 0.05, green: 0.42, blue: 0.95)
         case .green: return Color(red: 0.05, green: 0.68, blue: 0.30)
         case .gold: return Color(red: 0.85, green: 0.62, blue: 0.10)
@@ -27,7 +27,7 @@ enum KingTheme: String, CaseIterable, Identifiable {
 
     var dark: Color {
         switch self {
-        case .red: return Color(red: 0.42, green: 0.0, blue: 0.02)
+        case .red: return Color(red: 0.227, green: 0.027, blue: 0.067)
         case .blue: return Color(red: 0.02, green: 0.12, blue: 0.40)
         case .green: return Color(red: 0.0, green: 0.26, blue: 0.10)
         case .gold: return Color(red: 0.40, green: 0.27, blue: 0.0)

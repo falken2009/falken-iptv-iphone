@@ -9,9 +9,11 @@ struct LiveStream: Decodable, Identifiable, Hashable {
     let archiveDays: Int
     let hasArchive: Bool
     let categoryID: String?
+    /// Identifiant de la chaîne dans le guide XMLTV
+    let epgKey: String?
 
     enum Keys: String, CodingKey {
-        case stream_id, name, stream_icon, tv_archive, tv_archive_duration, category_id
+        case stream_id, name, stream_icon, tv_archive, tv_archive_duration, category_id, epg_channel_id
     }
 
     init(from decoder: Decoder) throws {
@@ -22,6 +24,7 @@ struct LiveStream: Decodable, Identifiable, Hashable {
         hasArchive = c.flex(.tv_archive) == "1"
         archiveDays = c.flex(.tv_archive_duration).flatMap { Int($0) } ?? 0
         categoryID = c.flex(.category_id)
+        epgKey = c.flex(.epg_channel_id).map { $0.trimmingCharacters(in: .whitespaces).lowercased() }.flatMap { $0.isEmpty ? nil : $0 }
     }
 }
 
@@ -36,19 +39,60 @@ struct ArchiveProgramme: Decodable, Identifiable, Hashable {
     let hasArchive: Bool
 
     enum Keys: String, CodingKey {
-        case id, title, description, start, start_timestamp, stop_timestamp, has_archive
+        case id, title, description, start, end, stop, start_timestamp, stop_timestamp, has_archive
     }
 
+    init(id: String, title: String, desc: String?, start: Date, stop: Date, serverStart: String, hasArchive: Bool) {
+        self.id = id
+        self.title = title
+        self.desc = desc
+        self.start = start
+        self.stop = stop
+        self.serverStart = serverStart
+        self.hasArchive = hasArchive
+    }
+
+    /// Les serveurs varient : dates en secondes ou en texte, has_archive en « 1 » ou « true »
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         id = c.flex(.id) ?? UUID().uuidString
         title = Self.decode64(c.flex(.title)) ?? "Programme"
         desc = Self.decode64(c.flex(.description))
-        start = Date(timeIntervalSince1970: c.flex(.start_timestamp).flatMap { Double($0) } ?? 0)
-        stop = Date(timeIntervalSince1970: c.flex(.stop_timestamp).flatMap { Double($0) } ?? 0)
+        let local = DateFormatter()
+        local.locale = Locale(identifier: "en_US_POSIX")
+        local.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        func text(_ key: Keys) -> Date? { c.flex(key).flatMap { local.date(from: String($0.prefix(19))) } }
+        let startStamp = c.flex(.start_timestamp).flatMap { Double($0) } ?? 0
+        let stopStamp = c.flex(.stop_timestamp).flatMap { Double($0) } ?? 0
+        start = startStamp > 0 ? Date(timeIntervalSince1970: startStamp) : (text(.start) ?? .distantPast)
+        stop = stopStamp > 0 ? Date(timeIntervalSince1970: stopStamp) : (text(.stop) ?? text(.end) ?? start.addingTimeInterval(3600))
         serverStart = c.flex(.start) ?? ""
-        hasArchive = c.flex(.has_archive) == "1"
+        let archive = c.flex(.has_archive)?.lowercased()
+        hasArchive = archive == "1" || archive == "true"
     }
+
+    /// Programme du guide (XMLTV), quand le fournisseur ne donne pas la liste du replay
+    init(guide p: Programme) {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        self.init(id: p.id, title: p.title, desc: p.desc, start: p.start, stop: p.stop,
+                  serverStart: f.string(from: p.start), hasArchive: true)
+    }
+
+    /// Créneau d'une heure, quand on ne connaît pas du tout le programme du jour
+    static func slot(_ start: Date) -> ArchiveProgramme {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        let h = start.formatted(date: .omitted, time: .shortened)
+        let e = start.addingTimeInterval(3600).formatted(date: .omitted, time: .shortened)
+        return ArchiveProgramme(id: "slot-\(start.timeIntervalSince1970)", title: "\(h) – \(e) · programme inconnu",
+                                desc: nil, start: start, stop: start.addingTimeInterval(3600),
+                                serverStart: f.string(from: start), hasArchive: true)
+    }
+
+    var isSlot: Bool { id.hasPrefix("slot-") }
 
     /// Les titres Xtream sont encodés en base64
     private static func decode64(_ value: String?) -> String? {
@@ -67,8 +111,12 @@ struct ArchiveTable: Decodable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
-        listings = ((try? c.decode([Lenient<ArchiveProgramme>].self, forKey: .epg_listings)) ?? [])
-            .compactMap(\.value)
+        // Liste, ou objet indexé selon les serveurs
+        if let list = try? c.decode([Lenient<ArchiveProgramme>].self, forKey: .epg_listings) {
+            listings = list.compactMap(\.value)
+        } else if let dict = try? c.decode([String: Lenient<ArchiveProgramme>].self, forKey: .epg_listings) {
+            listings = dict.values.compactMap(\.value)
+        }
     }
 }
 
@@ -226,6 +274,13 @@ struct CatchUpView: View {
                 }
 
                 let items = programmes(on: day)
+                if items.first?.isSlot == true {
+                    Text("Programme de ce jour inconnu : choisis l'heure à revoir. Les noms des émissions apparaîtront au fil des jours (ouvre le Guide une fois par jour).")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal)
+                        .padding(.bottom, 6)
+                }
                 List(items) { p in
                     Button {
                         play(p, on: stream)
@@ -290,14 +345,30 @@ struct CatchUpView: View {
     private func programmes(on day: Date) -> [ArchiveProgramme] {
         let next = Calendar.current.date(byAdding: .day, value: 1, to: day) ?? day
         let now = Date()
-        return programmes
-            .filter { $0.start >= day && $0.start < next && $0.stop < now && $0.hasArchive }
-            .sorted { $0.start > $1.start }
+        // 1) liste du fournisseur (has_archive pas toujours renseigné : la chaîne a le replay, ça suffit)
+        let fromProvider = programmes.filter { $0.start >= day && $0.start < next && $0.stop < now }
+        if !fromProvider.isEmpty { return fromProvider.sorted { $0.start > $1.start } }
+        // 2) guide XMLTV gardé sur l'iPhone (fournisseur ou xmltvfr.fr)
+        if let stream = selected {
+            let fromGuide = (EPGStore.shared?.programmes(forKey: stream.epgKey, name: stream.name) ?? [])
+                .filter { $0.start >= day && $0.start < next && $0.stop < now }
+                .map(ArchiveProgramme.init(guide:))
+            if !fromGuide.isEmpty { return fromGuide.sorted { $0.start > $1.start } }
+        }
+        // 3) créneaux d'une heure pour pouvoir revoir quand même
+        var slots: [ArchiveProgramme] = []
+        var t = day
+        while t < next, t.addingTimeInterval(3600) < now {
+            slots.append(.slot(t))
+            t = t.addingTimeInterval(3600)
+        }
+        return slots.reversed()
     }
 
     private func play(_ programme: ArchiveProgramme, on stream: LiveStream) {
         guard let url = store.xtream?.replayURL(stream: stream, programme: programme) else { return }
-        playing = PlayItem(title: "\(stream.name) · \(programme.title)", url: url, isReplay: true)
+        let title = programme.isSlot ? "\(stream.name) · \(programme.title.components(separatedBy: " · ").first ?? "")" : "\(stream.name) · \(programme.title)"
+        playing = PlayItem(title: title, url: url, isReplay: true)
     }
 
     private func loadStreams() async {

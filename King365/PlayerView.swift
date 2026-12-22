@@ -22,6 +22,10 @@ struct PlayerView: View {
     @State private var infoFlash = false
     @State private var infoTick = 0
     @State private var clock = Date()
+    /// Versions (HD, FHD, SD…) déjà essayées pour la chaîne en panne
+    @State private var qualityTried: Set<URL> = []
+    /// Direct d'où l'on est parti pour revoir le programme depuis son début
+    @State private var liveOrigin: PlayItem?
 
     init(item: PlayItem) {
         let start = item.preferredFormat
@@ -67,6 +71,15 @@ struct PlayerView: View {
                     }
                     if canZap {
                         sideButton("chevron.down", label: "Chaîne suivante") { zap(1) }
+                    }
+                    if current.isLive, programmeNow != nil, PlaylistStore.shared?.xtream != nil {
+                        sideButton("backward.end.fill", label: "Revoir le programme depuis le début") { restartProgramme() }
+                    }
+                    if liveOrigin != nil {
+                        sideButton("dot.radiowaves.left.and.right", label: "Retour au direct") { backToLive() }
+                    }
+                    if current.isLive, !otherQualities.isEmpty {
+                        sideButton("square.stack.3d.up", label: "Autre qualité (HD, FHD, SD…)") { _ = tryOtherQuality(manual: true) }
                     }
                     if current.isReplay {
                         sideButton("goforward", label: "Avancer de 2 minutes (passer la pub)") {
@@ -207,6 +220,82 @@ struct PlayerView: View {
         }
     }
 
+    // MARK: Autre qualité et retour au début
+
+    /// Qualité lue dans le nom de la chaîne
+    private func qualityLabel(_ name: String) -> String {
+        let u = name.uppercased()
+        if u.contains("FHD") || u.contains("1080") { return "FHD" }
+        if u.contains("H265") || u.contains("HEVC") { return "H265" }
+        if u.range(of: #"\b(UHD|4K)\b"#, options: .regularExpression) != nil { return "4K" }
+        if u.range(of: #"\bHD\b"#, options: .regularExpression) != nil { return "HD" }
+        if u.range(of: #"\bSD\b"#, options: .regularExpression) != nil { return "SD" }
+        return "autre version"
+    }
+
+    /// La même chaîne dans les autres qualités proposées par l'abonnement
+    private var otherQualities: [Channel] {
+        guard current.isLive, let all = PlaylistStore.shared?.channels else { return [] }
+        let key = ChannelName.simplify(current.title)
+        guard !key.isEmpty else { return [] }
+        let order = ["FHD", "HD", "SD", "H265", "4K", "autre version"]
+        var seen = Set<URL>()
+        return all.filter { $0.url != current.url && ChannelName.simplify($0.name) == key && seen.insert($0.url).inserted }
+            .sorted { (order.firstIndex(of: qualityLabel($0.name)) ?? 9) < (order.firstIndex(of: qualityLabel($1.name)) ?? 9) }
+    }
+
+    /// Passe à la même chaîne dans une autre qualité (automatique quand elle ne marche pas, ou à la demande)
+    @discardableResult
+    private func tryOtherQuality(manual: Bool = false) -> Bool {
+        qualityTried.insert(current.url)
+        let candidates = otherQualities.filter { !qualityTried.contains($0.url) }
+        guard let other = candidates.first ?? (manual ? otherQualities.first : nil) else {
+            if manual { flash("Aucune autre qualité trouvée") }
+            return false
+        }
+        qualityTried.insert(other.url)
+        flash(manual ? "Passage en \(qualityLabel(other.name))"
+                     : "\(qualityLabel(current.title)) indisponible : passage en \(qualityLabel(other.name))")
+        let item = PlayItem(title: other.name, url: other.url, siblings: current.siblings, siblingIndex: current.siblingIndex,
+                            epgKey: other.epgKey, logo: other.logo)
+        triedAlternate = false
+        useVLC = item.needsVLC
+        current = item
+        return true
+    }
+
+    private var programmeNow: Programme? {
+        EPGStore.shared?.programmes(forKey: current.epgKey, name: current.title).first { $0.isOn(at: clock) }
+    }
+
+    /// Identifiant Xtream de la chaîne, lu dans son lien (…/123.ts ou …/123)
+    private var streamID: String? {
+        let last = current.url.deletingPathExtension().lastPathComponent
+        return last.allSatisfy(\.isNumber) && !last.isEmpty ? last : nil
+    }
+
+    private func restartProgramme() {
+        guard let p = EPGStore.shared?.programmes(forKey: current.epgKey, name: current.title).first(where: { $0.isOn(at: Date()) }),
+              let id = streamID,
+              let url = PlaylistStore.shared?.xtream?.timeshiftURL(
+                streamID: id, start: p.start, minutes: Int(p.stop.timeIntervalSince(p.start) / 60)) else {
+            flash("Retour au début indisponible sur cette chaîne")
+            return
+        }
+        liveOrigin = current
+        flash("⏮ Début de « \(p.title) »")
+        upNext = nil
+        useVLC = true
+        current = PlayItem(title: "\(current.title) · \(p.title)", url: url, isReplay: true)
+    }
+
+    private func backToLive() {
+        guard let origin = liveOrigin else { return }
+        liveOrigin = nil
+        flash("🔴 Retour au direct")
+        play(origin)
+    }
+
     private func play(_ item: PlayItem) {
         let start = item.preferredFormat
         upNext = nil
@@ -217,7 +306,11 @@ struct PlayerView: View {
 
     /// La chaîne ne marche pas : on essaie l'autre format proposé par le serveur (.ts ⇄ .m3u8)
     private func tryAlternateFormat() {
-        guard !triedAlternate, let alt = current.alternateLiveURL else { return }
+        guard !triedAlternate, let alt = current.alternateLiveURL else {
+            // Les deux formats ont échoué : même chaîne dans une autre qualité
+            tryOtherQuality()
+            return
+        }
         triedAlternate = true
         let original = current.siblings.indices.contains(current.siblingIndex)
             ? current.siblings[current.siblingIndex].url : current.url
@@ -239,6 +332,8 @@ struct PlayerView: View {
 
     private func jump(to index: Int) {
         let item = sibling(at: index)
+        qualityTried = []
+        liveOrigin = nil
         play(item)
         clock = Date()
         infoFlash = true
@@ -270,8 +365,7 @@ struct ChannelInfoBar: View {
     let now: Date
 
     private var schedule: [Programme] {
-        guard let key = item.epgKey else { return [] }
-        return EPGStore.shared?.programmes(forKey: key) ?? []
+        return EPGStore.shared?.programmes(forKey: item.epgKey, name: item.title) ?? []
     }
 
     var body: some View {

@@ -254,6 +254,7 @@ private func message(_ error: Error) -> String {
 
 struct MoviesView: View {
     @EnvironmentObject var store: PlaylistStore
+    @State private var openRecent = true
     @State private var categories: [XCategory] = []
     @State private var loading = false
     @State private var error: String?
@@ -269,6 +270,8 @@ struct MoviesView: View {
                         MovieGrid(category: category)
                     }
                     .refreshable { await load() }
+                    // Ouvre directement « Derniers ajouts » ; retour = liste des catégories
+                    .navigationDestination(isPresented: $openRecent) { MovieGrid(category: .recent) }
                 }
             }
             .navigationTitle("Films")
@@ -309,7 +312,7 @@ struct MovieGrid: View {
     @State private var loading = true
     @State private var error: String?
     @State private var search = ""
-    @AppStorage("catalogSort") private var sort: CatalogSort = .az
+    @AppStorage("catalogSortV2") private var sort: CatalogSort = .recent
     @AppStorage("groupSagas") private var groupSagas = true
     @State private var filter = MovieFilter()
     @EnvironmentObject var parental: ParentalStore
@@ -490,6 +493,7 @@ struct MovieDetailView: View {
 
 struct SeriesView: View {
     @EnvironmentObject var store: PlaylistStore
+    @State private var openRecent = true
     @State private var categories: [XCategory] = []
     @State private var loading = false
     @State private var error: String?
@@ -505,6 +509,7 @@ struct SeriesView: View {
                         SeriesGrid(category: category)
                     }
                     .refreshable { await load() }
+                    .navigationDestination(isPresented: $openRecent) { SeriesGrid(category: .recent) }
                 }
             }
             .navigationTitle("Séries")
@@ -545,7 +550,7 @@ struct SeriesGrid: View {
     @State private var loading = true
     @State private var error: String?
     @State private var search = ""
-    @AppStorage("catalogSort") private var sort: CatalogSort = .az
+    @AppStorage("catalogSortV2") private var sort: CatalogSort = .recent
     @EnvironmentObject var parental: ParentalStore
     @State private var categoryNames: [String: String] = [:]
     @AppStorage("groupSagas") private var groupSagas = true

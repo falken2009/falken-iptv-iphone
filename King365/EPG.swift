@@ -20,10 +20,29 @@ nonisolated struct Programme: Codable, Hashable, Identifiable, Sendable {
     }
 }
 
+/// Nom de chaîne simplifié pour reconnaître la même chaîne d'une source à l'autre :
+/// « FR: TF1 HD », « TF1 FHD », « TF1.fr » → « tf1 »
+enum ChannelName {
+    static func simplify(_ name: String) -> String {
+        var n = name.lowercased().folding(options: .diacriticInsensitive, locale: Locale(identifier: "fr_FR"))
+        n = n.replacingOccurrences(of: #"^\s*\|?[a-z]{2,3}\s*[:|\-]\s*"#, with: "", options: .regularExpression)
+        n = n.replacingOccurrences(of: #"\.(fr|be|ch|ca|uk|com)$"#, with: "", options: .regularExpression)
+        n = n.replacingOccurrences(of: #"\b(fhd|uhd|hd|sd|4k|hevc|h265|h264|1080p?|720p?|backup|direct|live)\b"#,
+                                   with: " ", options: .regularExpression)
+        n = n.replacingOccurrences(of: "+", with: "plus")
+        n = n.replacingOccurrences(of: #"[^a-z0-9]"#, with: "", options: .regularExpression)
+        return n
+    }
+}
+
 /// Lecture en flux du fichier XMLTV : ne garde que tes chaînes et les 36 prochaines heures,
 /// pour rester rapide même avec un guide de plusieurs centaines de Mo.
 nonisolated final class XMLTVParser: NSObject, XMLParserDelegate {
-    private let wanted: Set<String>
+    private var wanted: Set<String>
+    private let wantedNames: Set<String>
+    /// Nom simplifié → identifiant de la chaîne dans ce guide
+    private(set) var names: [String: String] = [:]
+    private var channelID: String?
     private let from: Date
     private let to: Date
 
@@ -39,8 +58,9 @@ nonisolated final class XMLTVParser: NSObject, XMLParserDelegate {
     private let withZone: DateFormatter
     private let plain: DateFormatter
 
-    init(wanted: Set<String>, from: Date, to: Date) {
+    init(wanted: Set<String>, wantedNames: Set<String> = [], from: Date, to: Date) {
         self.wanted = wanted
+        self.wantedNames = wantedNames
         self.from = from
         self.to = to
 
@@ -72,7 +92,21 @@ nonisolated final class XMLTVParser: NSObject, XMLParserDelegate {
     func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
                 qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
         switch elementName {
+        case "channel":
+            let id = attributeDict["id"]?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
+            channelID = id
+            let simple = ChannelName.simplify(id)
+            if !simple.isEmpty, wantedNames.contains(simple) {
+                wanted.insert(id)
+                if names[simple] == nil { names[simple] = id }
+            }
+        case "display-name":
+            if channelID != nil {
+                buffer = ""
+                collecting = true
+            }
         case "programme":
+            channelID = nil
             let ch = attributeDict["channel"]?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
             if wanted.contains(ch),
                let s = date(attributeDict["start"]),
@@ -103,6 +137,17 @@ nonisolated final class XMLTVParser: NSObject, XMLParserDelegate {
     func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?,
                 qualifiedName qName: String?) {
         switch elementName {
+        case "display-name":
+            if collecting, let id = channelID {
+                let simple = ChannelName.simplify(buffer)
+                if !simple.isEmpty, wantedNames.contains(simple) {
+                    wanted.insert(id)
+                    if names[simple] == nil { names[simple] = id }
+                }
+            }
+            collecting = false
+        case "channel":
+            channelID = nil
         case "title":
             if collecting, title == nil { title = buffer.trimmingCharacters(in: .whitespacesAndNewlines) }
             collecting = false
@@ -125,6 +170,15 @@ nonisolated final class XMLTVParser: NSObject, XMLParserDelegate {
 @MainActor
 final class EPGStore: ObservableObject {
     @Published private(set) var programmes: [String: [Programme]] = [:]
+    /// Nom de chaîne simplifié → clé du guide (quand l'identifiant de la playlist ne correspond pas)
+    @Published private(set) var names: [String: String] = [:]
+    /// Source utilisée au dernier chargement (affichée dans Réglages)
+    @Published private(set) var sourceLabel = ""
+
+    /// Guide public français, utilisé quand celui du fournisseur est vide ou incomplet
+    static let publicGuide = URL(string: "https://xmltvfr.fr/xmltv/xmltv_tnt.xml")!
+    /// Programmes passés gardés pour le replay
+    static let historyDays = 8.0
     @Published private(set) var isLoading = false
     @Published private(set) var lastUpdate: Date?
     @Published var errorMessage: String?
@@ -144,6 +198,18 @@ final class EPGStore: ObservableObject {
 
     func programmes(forKey key: String) -> [Programme] { programmes[key] ?? [] }
 
+    /// Programmes d'une chaîne par son identifiant de guide, sinon par son nom
+    func programmes(forKey key: String?, name: String) -> [Programme] {
+        if let key, let list = programmes[key] { return list }
+        if let k = names[ChannelName.simplify(name)] { return programmes[k] ?? [] }
+        return []
+    }
+
+    private var namesURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("epg-noms.json")
+    }
+
     init() {
         customURL = defaults.string(forKey: "epgCustomURL") ?? ""
         lastUpdate = defaults.object(forKey: "epgLastUpdate") as? Date
@@ -151,17 +217,19 @@ final class EPGStore: ObservableObject {
            let cached = try? JSONDecoder().decode([String: [Programme]].self, from: data) {
             programmes = cached
         }
+        if let data = try? Data(contentsOf: namesURL),
+           let cached = try? JSONDecoder().decode([String: String].self, from: data) {
+            names = cached
+        }
         Self.shared = self
     }
 
     func current(for channel: Channel, at date: Date = .now) -> Programme? {
-        guard let key = channel.epgKey else { return nil }
-        return programmes[key]?.first { $0.isOn(at: date) }
+        programmes(forKey: channel.epgKey, name: channel.name).first { $0.isOn(at: date) }
     }
 
     func schedule(for channel: Channel, from date: Date = .now) -> [Programme] {
-        guard let key = channel.epgKey else { return [] }
-        return programmes[key]?.filter { $0.stop > date } ?? []
+        programmes(forKey: channel.epgKey, name: channel.name).filter { $0.stop > date }
     }
 
     /// Priorité : lien saisi à la main, puis guide Xtream, puis lien indiqué dans la playlist
@@ -182,12 +250,9 @@ final class EPGStore: ObservableObject {
         guard !isLoading else { return }
         errorMessage = nil
 
-        guard let url = sourceURL(store: store) else {
-            if manual { errorMessage = AppError.noEPGSource.errorDescription }
-            return
-        }
         let wanted = Set(store.channels.compactMap(\.epgKey))
-        guard !wanted.isEmpty else {
+        let wantedNames = Set(store.channels.map { ChannelName.simplify($0.name) }.filter { !$0.isEmpty })
+        guard !wanted.isEmpty || !wantedNames.isEmpty else {
             if manual { errorMessage = AppError.noEPGIDs.errorDescription }
             return
         }
@@ -195,29 +260,73 @@ final class EPGStore: ObservableObject {
         isLoading = true
         defer { isLoading = false }
 
-        do {
-            let tempFile = try await Net.download(from: url, timeout: 240)
+        // 1) guide du fournisseur (ou lien saisi), 2) guide public français si le premier est vide ou incomplet
+        var sources: [(String, URL)] = []
+        if let url = sourceURL(store: store) { sources.append(("fournisseur", url)) }
+        sources.append(("xmltvfr.fr", Self.publicGuide))
 
-            let file = FileManager.default.temporaryDirectory.appendingPathComponent("epg.xml")
-            try? FileManager.default.removeItem(at: file)
-            try FileManager.default.moveItem(at: tempFile, to: file)
+        var merged: [String: [Programme]] = [:]
+        var mergedNames: [String: String] = [:]
+        var used: [String] = []
+        var lastError: Error?
+        let from = Date().addingTimeInterval(-Self.historyDays * 86_400)
+        let to = Date().addingTimeInterval(36 * 3600)
 
-            let from = Date().addingTimeInterval(-3 * 3600)
-            let to = Date().addingTimeInterval(36 * 3600)
-            let parsed = await Task.detached(priority: .userInitiated) {
-                XMLTVParser(wanted: wanted, from: from, to: to).parse(file)
-            }.value
-            try? FileManager.default.removeItem(at: file)
+        for (label, url) in sources {
+            do {
+                let tempFile = try await Net.download(from: url, timeout: 240)
+                let file = FileManager.default.temporaryDirectory.appendingPathComponent("epg-\(label).xml")
+                try? FileManager.default.removeItem(at: file)
+                try FileManager.default.moveItem(at: tempFile, to: file)
 
-            guard !parsed.isEmpty else { throw AppError.emptyEPG }
-            programmes = parsed
-            lastUpdate = .now
-            defaults.set(lastUpdate, forKey: "epgLastUpdate")
-            try? JSONEncoder().encode(parsed).write(to: cacheURL)
-        } catch {
-            if manual || programmes.isEmpty {
-                errorMessage = Net.message(for: error)
+                let (parsed, foundNames) = await Task.detached(priority: .userInitiated) { () -> ([String: [Programme]], [String: String]) in
+                    let parser = XMLTVParser(wanted: wanted, wantedNames: wantedNames, from: from, to: to)
+                    let result = parser.parse(file)
+                    return (result, parser.names)
+                }.value
+                try? FileManager.default.removeItem(at: file)
+
+                if !parsed.isEmpty {
+                    // La première source garde la priorité pour une même chaîne
+                    for (k, v) in parsed where merged[k] == nil { merged[k] = v }
+                    for (k, v) in foundNames where mergedNames[k] == nil { mergedNames[k] = v }
+                    used.append(label)
+                }
+            } catch {
+                lastError = error
             }
+            // Assez de chaînes couvertes : inutile d'aller plus loin
+            let covered = store.channels.filter { ch in
+                (ch.epgKey.map { merged[$0] != nil } ?? false) || mergedNames[ChannelName.simplify(ch.name)] != nil
+            }.count
+            if covered * 2 >= max(store.channels.count, 1) { break }
         }
+
+        guard !merged.isEmpty else {
+            if manual || programmes.isEmpty {
+                errorMessage = lastError.map { Net.message(for: $0) } ?? AppError.emptyEPG.errorDescription
+            }
+            return
+        }
+
+        // Historique : les programmes passés déjà connus restent (replay des jours précédents)
+        let limit = from
+        var withHistory = merged
+        for (k, old) in programmes {
+            let kept = old.filter { $0.stop > limit }
+            guard !kept.isEmpty else { continue }
+            let fresh = withHistory[k] ?? []
+            let starts = Set(fresh.map(\.start))
+            withHistory[k] = (kept.filter { !starts.contains($0.start) } + fresh).sorted { $0.start < $1.start }
+        }
+        for (k, v) in names where mergedNames[k] == nil { mergedNames[k] = v }
+
+        programmes = withHistory
+        names = mergedNames
+        sourceLabel = used.joined(separator: " + ")
+        lastUpdate = .now
+        defaults.set(lastUpdate, forKey: "epgLastUpdate")
+        try? JSONEncoder().encode(withHistory).write(to: cacheURL)
+        try? JSONEncoder().encode(mergedNames).write(to: namesURL)
     }
 }

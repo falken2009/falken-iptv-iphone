@@ -34,6 +34,116 @@ enum MovieCollections {
         let pair: (display: String, key: String)?
     }
 
+    // MARK: Franchises (titres différents, même univers) et ordre de l'histoire
+
+    private static let franchises: [(String, [String])] = [
+        ("Batman", ["batman", "dark knight"]),
+        ("Superman", ["superman", "man of steel"]),
+        ("Spider-Man", ["spider man", "spiderman", "amazing spider"]),
+        ("X-Men", ["x men", "wolverine", "deadpool"]),
+        ("Marvel (MCU)", ["avengers", "iron man", "captain america", "thor", "hulk", "black widow", "guardians of the galaxy",
+                          "gardiens de la galaxie", "ant man", "doctor strange", "black panther", "captain marvel", "eternals",
+                          "les eternels", "shang chi", "the marvels"]),
+        ("Star Wars", ["star wars", "rogue one", "mandalorian"]),
+        ("Harry Potter", ["harry potter", "fantastic beasts", "animaux fantastiques"]),
+        ("Le Seigneur des anneaux", ["seigneur des anneaux", "lord of the rings", "le hobbit", "the hobbit"]),
+        ("Fast & Furious", ["fast furious", "fast and furious", "fast and the furious", "furious 7", "tokyo drift", "2 fast 2 furious"]),
+        ("James Bond", ["james bond", "007"]),
+        ("Mission Impossible", ["mission impossible"]),
+        ("Les 4 Fantastiques", ["fantastic four", "4 fantastiques", "quatre fantastiques", "fantastic 4"]),
+        ("Jurassic Park", ["jurassic"])
+    ]
+
+    private static let storyOrder: [String: [[String]]] = [
+        "Marvel (MCU)": [
+            ["captain america first avenger", "captain america the first avenger", "captain america le premier vengeur"],
+            ["captain marvel"], ["iron man"], ["iron man 2"],
+            ["incredible hulk", "incroyable hulk"], ["thor"], ["avengers", "the avengers"],
+            ["thor the dark world", "thor le monde des tenebres"], ["iron man 3"],
+            ["captain america the winter soldier", "captain america winter soldier", "captain america le soldat de l hiver"],
+            ["guardians of the galaxy", "les gardiens de la galaxie"],
+            ["guardians of the galaxy vol 2", "les gardiens de la galaxie vol 2", "gardiens de la galaxie 2"],
+            ["avengers age of ultron", "avengers l ere d ultron"], ["ant man", "ant man 1"],
+            ["captain america civil war"], ["black widow"], ["black panther"], ["doctor strange"],
+            ["thor ragnarok"], ["ant man and the wasp", "ant man et la guepe"],
+            ["avengers infinity war"], ["avengers endgame"], ["shang chi"],
+            ["eternals", "les eternels"],
+            ["doctor strange in the multiverse of madness", "doctor strange multiverse"],
+            ["black panther wakanda forever"], ["thor love and thunder"],
+            ["ant man and the wasp quantumania", "ant man quantumania"],
+            ["guardians of the galaxy vol 3", "les gardiens de la galaxie vol 3", "gardiens de la galaxie 3"],
+            ["the marvels"]
+        ],
+        "Star Wars": [
+            ["menace fantome", "phantom menace"], ["attaque des clones", "attack of the clones"],
+            ["clone wars"], ["revanche des sith", "revenge of the sith"], ["solo"],
+            ["rogue one"], ["un nouvel espoir", "a new hope"],
+            ["l empire contre attaque", "empire strikes back"], ["retour du jedi", "return of the jedi"],
+            ["reveil de la force", "force awakens"], ["derniers jedi", "last jedi"],
+            ["ascension de skywalker", "rise of skywalker"]
+        ],
+        "Le Seigneur des anneaux": [
+            ["un voyage inattendu", "unexpected journey"], ["desolation de smaug", "desolation of smaug"],
+            ["bataille des cinq armees", "battle of the five armies"],
+            ["communaute de l anneau", "fellowship of the ring"], ["les deux tours", "the two towers"],
+            ["retour du roi", "return of the king"]
+        ],
+        "Fast & Furious": [
+            ["the fast and the furious", "fast and furious 1"], ["2 fast 2 furious", "fast 2 furious"],
+            ["fast furious", "fast and furious"], ["fast five", "fast furious 5", "fast and furious 5"],
+            ["fast furious 6", "fast and furious 6", "furious 6"],
+            ["the fast and the furious tokyo drift", "tokyo drift"],
+            ["furious 7", "fast furious 7"], ["fate of the furious", "furious 8", "fast furious 8"],
+            ["f9", "fast 9"], ["fast x"]
+        ]
+    ]
+
+    private static let numberWords: [String: String] = [
+        "deux": "2", "trois": "3", "quatre": "4", "cinq": "5", "six": "6", "sept": "7", "huit": "8", "neuf": "9",
+        "dix": "10", "two": "2", "three": "3", "four": "4", "five": "5", "seven": "7", "eight": "8", "nine": "9", "ten": "10"
+    ]
+
+    /// « Les Quatre Fantastiques » = « Les 4 Fantastiques »
+    private static func digits(_ text: String) -> String {
+        text.split(separator: " ").map { numberWords[String($0)] ?? String($0) }.joined(separator: " ")
+    }
+
+    /// Texte réduit à des mots séparés par une espace, encadré d'espaces
+    private static func words(_ text: String) -> String {
+        let cleaned = String(fold(text).map { $0.isLetter || $0.isNumber ? $0 : " " })
+        return " " + cleaned.split(separator: " ").joined(separator: " ") + " "
+    }
+
+    /// Franchise reconnue dans un titre : la plus tôt citée l'emporte
+    static func franchise(of text: String) -> String? {
+        let t = words(text)
+        var best: (Int, String)?
+        for (name, terms) in franchises {
+            for term in terms {
+                if let r = t.range(of: words(term)) {
+                    let at = t.distance(from: t.startIndex, to: r.lowerBound)
+                    if best == nil || at < best!.0 { best = (at, name) }
+                }
+            }
+        }
+        return best?.1
+    }
+
+    /// Rang dans l'ordre de l'histoire ; le terme le plus long gagne (« iron man 2 » plutôt que « iron man »)
+    private static func storyRank(_ franchise: String, _ name: String) -> Int? {
+        guard let order = storyOrder[franchise] else { return nil }
+        let t = " " + digits(words(name).trimmingCharacters(in: .whitespaces)) + " "
+        var best: Int?
+        var bestLen = 0
+        for (rank, terms) in order.enumerated() {
+            for term in terms {
+                let w = " " + digits(words(term).trimmingCharacters(in: .whitespaces)) + " "
+                if t.contains(w), w.count > bestLen { best = rank; bestLen = w.count }
+            }
+        }
+        return best
+    }
+
     private static func fold(_ s: String) -> String {
         s.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
             .trimmingCharacters(in: .whitespaces)
@@ -79,7 +189,7 @@ enum MovieCollections {
                 pair = (display, fold(display))
             }
         }
-        return Base(display: s, key: fold(s), pair: pair)
+        return Base(display: s, key: digits(fold(s)), pair: pair)
     }
 
     /// Regroupe les films qui appartiennent à la même saga ; l'ordre de la liste d'origine est conservé.
@@ -118,16 +228,22 @@ enum MovieCollections {
             return k
         }
 
+        // Franchise reconnue (Batman / The Dark Knight, Superman / Man of Steel…) : même saga malgré des titres différents
+        let finalKeys: [(key: String, display: String)] = zip(movies, keys).map { movie, k in
+            if let f = franchise(of: movie.name) ?? franchise(of: k.display) { return ("franchise:" + fold(f), f) }
+            return k
+        }
+
         var buckets: [String: [Movie]] = [:]
         var displayNames: [String: String] = [:]
-        for (movie, k) in zip(movies, keys) {
+        for (movie, k) in zip(movies, finalKeys) {
             buckets[k.key, default: []].append(movie)
             if displayNames[k.key] == nil { displayNames[k.key] = k.display }
         }
 
         var emitted = Set<String>()
         var entries: [MovieEntry] = []
-        for (movie, k) in zip(movies, keys) {
+        for (movie, k) in zip(movies, finalKeys) {
             let members = buckets[k.key] ?? []
             if members.count >= 2 {
                 guard !emitted.contains(k.key) else { continue }
@@ -135,7 +251,7 @@ enum MovieCollections {
                 entries.append(.collection(MovieCollection(
                     id: k.key,
                     name: displayNames[k.key] ?? movie.name,
-                    movies: chronological(members)
+                    movies: chronological(members, franchise: displayNames[k.key])
                 )))
             } else {
                 entries.append(.movie(movie))
@@ -145,8 +261,18 @@ enum MovieCollections {
     }
 
     /// Ordre de sortie quand l'année est connue, sinon ordre naturel des titres (« 2 » avant « 10 »)
-    private static func chronological(_ movies: [Movie]) -> [Movie] {
+    /// Ordre de l'histoire pour les grandes franchises (MCU, Star Wars…), sinon ordre de sortie
+    private static func chronological(_ movies: [Movie], franchise: String? = nil) -> [Movie] {
         movies.sorted { a, b in
+            if let f = franchise {
+                let ra = storyRank(f, stripCatalogPrefix(a.name)), rb = storyRank(f, stripCatalogPrefix(b.name))
+                switch (ra, rb) {
+                case let (x?, y?) where x != y: return x < y
+                case (_?, nil): return true
+                case (nil, _?): return false
+                default: break
+                }
+            }
             switch (a.year, b.year) {
             case let (ya?, yb?) where ya != yb:
                 return ya < yb

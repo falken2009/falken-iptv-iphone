@@ -120,6 +120,14 @@ struct XtreamAPI {
         return URL(string: "\(host)/timeshift/\(enc(username))/\(enc(password))/\(minutes)/\(start)/\(stream.id).ts")
     }
 
+    /// Revoir le programme en cours depuis son début (rattrapage) : même lien que le replay
+    func timeshiftURL(streamID: String, start: Date, minutes: Int) -> URL? {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd:HH-mm"
+        return URL(string: "\(host)/timeshift/\(enc(username))/\(enc(password))/\(max(minutes, 1))/\(f.string(from: start))/\(streamID).ts")
+    }
+
     func movieInfo(_ id: String) async throws -> MovieInfo {
         try await call("get_vod_info", [URLQueryItem(name: "vod_id", value: id)], as: MovieInfo.self)
     }
@@ -148,6 +156,7 @@ struct Flex: Decodable {
         if let s = try? c.decode(String.self) { value = s }
         else if let i = try? c.decode(Int.self) { value = String(i) }
         else if let d = try? c.decode(Double.self) { value = String(d) }
+        else if let b = try? c.decode(Bool.self) { value = b ? "1" : "0" }
         else { value = nil }
     }
 }

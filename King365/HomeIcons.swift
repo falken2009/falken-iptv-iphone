@@ -15,7 +15,7 @@ struct RedTileStyle: ViewModifier {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius)
-                    .stroke(Color.white.opacity(0.92), lineWidth: lineWidth)
+                    .stroke(Color.black, lineWidth: lineWidth)   // cadre noir, comme sur le Fire
             )
             .shadow(color: .black.opacity(0.45), radius: 8, y: 4)
     }
