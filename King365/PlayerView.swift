@@ -26,6 +26,8 @@ struct PlayerView: View {
     @State private var qualityTried: Set<URL> = []
     /// Direct d'où l'on est parti pour revoir le programme depuis son début
     @State private var liveOrigin: PlayItem?
+    /// La même chaîne dans les autres qualités de l'abonnement
+    @State private var otherQualities: [Channel] = []
 
     init(item: PlayItem) {
         let start = item.preferredFormat
@@ -129,6 +131,14 @@ struct PlayerView: View {
                 nextUpCard(next)
             }
         }
+        .task(id: current.url) { await loadQualities() }
+        // Glisser vers le haut ou le bas sur la vidéo : chaîne suivante ou précédente
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 60).onEnded { g in
+                guard canZap, abs(g.translation.height) > abs(g.translation.width) * 1.5 else { return }
+                zap(g.translation.height < 0 ? 1 : -1)
+            }
+        )
         .task(id: infoTick) {
             guard infoTick > 0 else { return }
             try? await Task.sleep(for: .seconds(5))
@@ -233,15 +243,23 @@ struct PlayerView: View {
         return "autre version"
     }
 
-    /// La même chaîne dans les autres qualités proposées par l'abonnement
-    private var otherQualities: [Channel] {
-        guard current.isLive, let all = PlaylistStore.shared?.channels else { return [] }
-        let key = ChannelName.simplify(current.title)
-        guard !key.isEmpty else { return [] }
+    /// Cherche la même chaîne dans les autres qualités, hors de l'écran : l'abonnement compte
+    /// des milliers de chaînes, et le faire à chaque affichage bloquait les boutons
+    private func loadQualities() async {
+        otherQualities = []
+        guard current.isLive, let all = PlaylistStore.shared?.channels else { return }
+        let title = current.title, url = current.url
+        let found = await Task.detached(priority: .utility) { () -> [Channel] in
+            let key = ChannelName.simplify(title)
+            guard !key.isEmpty else { return [] }
+            var seen = Set<URL>()
+            return all.filter { $0.url != url && ChannelName.simplify($0.name) == key && seen.insert($0.url).inserted }
+        }.value
+        guard !Task.isCancelled else { return }
         let order = ["FHD", "HD", "SD", "H265", "4K", "autre version"]
-        var seen = Set<URL>()
-        return all.filter { $0.url != current.url && ChannelName.simplify($0.name) == key && seen.insert($0.url).inserted }
-            .sorted { (order.firstIndex(of: qualityLabel($0.name)) ?? 9) < (order.firstIndex(of: qualityLabel($1.name)) ?? 9) }
+        otherQualities = found.sorted {
+            (order.firstIndex(of: qualityLabel($0.name)) ?? 9) < (order.firstIndex(of: qualityLabel($1.name)) ?? 9)
+        }
     }
 
     /// Passe à la même chaîne dans une autre qualité (automatique quand elle ne marche pas, ou à la demande)

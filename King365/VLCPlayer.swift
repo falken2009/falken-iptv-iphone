@@ -38,6 +38,10 @@ final class VLCController: ObservableObject {
     private var everPlayed = false
     private var startedAt = Date()
     private var startRetried = false
+    private var launched = false
+    private var closed = false
+    /// File commune : une chaîne se ferme avant que la suivante s'ouvre
+    private static let queue = DispatchQueue(label: "falken.vlc")
     private var lastReconnect = Date.distantPast
 
     init(url: URL, resumeKey: String? = nil, startAt: Double? = nil, muted: Bool = false, item: PlayItem? = nil) {
@@ -77,7 +81,15 @@ final class VLCController: ObservableObject {
 
     func start() {
         startedAt = Date()
-        player.play()
+        // Zapping : on laisse l'ancienne chaîne se fermer, et seule celle où l'on s'arrête est ouverte
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard let self, !self.closed else { return }
+            let player = self.player
+            Self.queue.async { player.play() }
+            self.startedAt = Date()
+            self.launched = true
+        }
         poll?.cancel()
         poll = Task { [weak self] in
             while !Task.isCancelled {
@@ -91,7 +103,10 @@ final class VLCController: ObservableObject {
         saveProgress()
         poll?.cancel()
         poll = nil
-        player.stop()
+        closed = true
+        // Fermer un flux peut prendre plusieurs secondes : hors de l'écran, sinon l'appli se fige
+        let player = self.player
+        Self.queue.async { player.stop() }
     }
 
     func togglePlay() {
@@ -123,7 +138,14 @@ final class VLCController: ObservableObject {
         currentSubtitle = id
     }
 
+    /// Ferme et rouvre le flux sans bloquer l'écran
+    private func restart() {
+        let player = self.player
+        Self.queue.async { player.stop(); player.play() }
+    }
+
     private func refresh() {
+        guard launched, !closed else { return }
         isPlaying = player.isPlaying
 
         // Reprise : on se place au bon endroit dès que la lecture a démarré
@@ -145,8 +167,7 @@ final class VLCController: ObservableObject {
             if Date().timeIntervalSince(lastReconnect) > 3 {
                 reconnects += 1
                 lastReconnect = Date()
-                player.stop()
-                player.play()
+                restart()
             }
             buffering = true
             return
@@ -165,8 +186,7 @@ final class VLCController: ObservableObject {
             }
             if waited > retryAt && !startRetried {
                 startRetried = true
-                player.stop()
-                player.play()
+                restart()
             }
         }
 

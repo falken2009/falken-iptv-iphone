@@ -23,14 +23,30 @@ nonisolated struct Programme: Codable, Hashable, Identifiable, Sendable {
 /// Nom de chaîne simplifié pour reconnaître la même chaîne d'une source à l'autre :
 /// « FR: TF1 HD », « TF1 FHD », « TF1.fr » → « tf1 »
 enum ChannelName {
+    private static let rules: [(NSRegularExpression, String)] = [
+        (#"^\s*\|?[a-z]{2,3}\s*[:|\-]\s*"#, ""),
+        (#"\.(fr|be|ch|ca|uk|com)$"#, ""),
+        (#"\b(fhd|uhd|hd|sd|4k|hevc|h265|h264|1080p?|720p?|backup|direct|live)\b"#, " "),
+        (#"\+"#, "plus"),
+        (#"[^a-z0-9]"#, "")
+    ].compactMap { pattern, with in (try? NSRegularExpression(pattern: pattern)).map { ($0, with) } }
+
+    /// Résultats gardés en mémoire : avec des milliers de chaînes, tout recalculer bloquait l'écran
+    private static var cache: [String: String] = [:]
+    private static let lock = NSLock()
+
     static func simplify(_ name: String) -> String {
+        lock.lock()
+        let known = cache[name]
+        lock.unlock()
+        if let known { return known }
         var n = name.lowercased().folding(options: .diacriticInsensitive, locale: Locale(identifier: "fr_FR"))
-        n = n.replacingOccurrences(of: #"^\s*\|?[a-z]{2,3}\s*[:|\-]\s*"#, with: "", options: .regularExpression)
-        n = n.replacingOccurrences(of: #"\.(fr|be|ch|ca|uk|com)$"#, with: "", options: .regularExpression)
-        n = n.replacingOccurrences(of: #"\b(fhd|uhd|hd|sd|4k|hevc|h265|h264|1080p?|720p?|backup|direct|live)\b"#,
-                                   with: " ", options: .regularExpression)
-        n = n.replacingOccurrences(of: "+", with: "plus")
-        n = n.replacingOccurrences(of: #"[^a-z0-9]"#, with: "", options: .regularExpression)
+        for (regex, with) in rules {
+            n = regex.stringByReplacingMatches(in: n, range: NSRange(n.startIndex..., in: n), withTemplate: with)
+        }
+        lock.lock()
+        cache[name] = n
+        lock.unlock()
         return n
     }
 }
@@ -251,14 +267,18 @@ final class EPGStore: ObservableObject {
         errorMessage = nil
 
         let wanted = Set(store.channels.compactMap(\.epgKey))
-        let wantedNames = Set(store.channels.map { ChannelName.simplify($0.name) }.filter { !$0.isEmpty })
+        guard !store.channels.isEmpty else { return }
+        isLoading = true
+        defer { isLoading = false }
+        // Hors de l'écran : il peut y avoir des milliers de noms à simplifier
+        let channelNames = store.channels.map(\.name)
+        let wantedNames = await Task.detached(priority: .userInitiated) {
+            Set(channelNames.map { ChannelName.simplify($0) }.filter { !$0.isEmpty })
+        }.value
         guard !wanted.isEmpty || !wantedNames.isEmpty else {
             if manual { errorMessage = AppError.noEPGIDs.errorDescription }
             return
         }
-
-        isLoading = true
-        defer { isLoading = false }
 
         // 1) guide du fournisseur (ou lien saisi), 2) guide public français si le premier est vide ou incomplet
         var sources: [(String, URL)] = []
