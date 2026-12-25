@@ -395,6 +395,7 @@ struct SettingsView: View {
                 }
                 .listRowBackground(Color.black.opacity(0.35))
 
+                JournalSettingsSection()
                 ConnectionSettingsSection()
                 TmdbSettingsSection()
                 SyncSettingsSection()

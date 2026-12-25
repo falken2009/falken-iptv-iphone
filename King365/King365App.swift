@@ -10,6 +10,7 @@ struct King365App: App {
     @StateObject private var reminders = ReminderStore()
 
     init() {
+        Journal.start()
         // Permet le son même en mode silencieux, l'AirPlay et l'image dans l'image
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
     }

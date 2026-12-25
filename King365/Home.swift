@@ -35,6 +35,7 @@ struct RootView: View {
         .onChange(of: scenePhase) {
             // Le contrôle parental se reverrouille dès que l'appli passe en arrière-plan
             if scenePhase == .background { parental.relock() }
+            Journal.setActive(scenePhase == .active)
         }
     }
 }

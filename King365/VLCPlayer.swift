@@ -2,6 +2,47 @@ import SwiftUI
 import UIKit
 import VLCKitSPM
 
+// MARK: - Fermeture des lecteurs VLC
+
+/// VLC s'arrête en différé, et le libérer avant la fin de son arrêt fait planter l'appli.
+/// Chaque lecteur fermé est donc gardé ici jusqu'à ce qu'il soit vraiment arrêté.
+@MainActor
+enum VLCReaper {
+    /// File commune : les ordres envoyés à VLC ne bloquent jamais l'écran
+    static let queue = DispatchQueue(label: "falken.vlc")
+    private static var closing: [ObjectIdentifier: VLCMediaPlayer] = [:]
+    /// Lecteurs qui n'ont jamais confirmé leur arrêt : gardés, les libérer ferait planter l'appli
+    private static var stuck: [VLCMediaPlayer] = []
+
+    static var busy: Bool { !closing.isEmpty }
+
+    static func close(_ player: VLCMediaPlayer) {
+        let id = ObjectIdentifier(player)
+        guard closing[id] == nil else { return }
+        closing[id] = player
+        queue.async { player.stop() }
+        Task { @MainActor in
+            var calm = 0
+            for i in 1...60 {
+                try? await Task.sleep(for: .milliseconds(250))
+                if player.state == .stopped && !player.isPlaying {
+                    calm += 1
+                    if calm >= 3 { break }
+                } else {
+                    calm = 0
+                    // Un lancement a pu arriver juste après l'arrêt : on redemande
+                    if i % 8 == 0 { queue.async { player.stop() } }
+                }
+            }
+            if calm < 3 {
+                stuck.append(player)
+                Journal.log("VLC : arrêt non confirmé")
+            }
+            closing[id] = nil
+        }
+    }
+}
+
 // MARK: - Pilotage du lecteur VLC (MKV, AVI, TS…)
 
 struct MediaTrack: Identifiable, Hashable {
@@ -40,9 +81,14 @@ final class VLCController: ObservableObject {
     private var startRetried = false
     private var launched = false
     private var closed = false
-    /// File commune : une chaîne se ferme avant que la suivante s'ouvre
-    private static let queue = DispatchQueue(label: "falken.vlc")
+    private var restarting = false
     private var lastReconnect = Date.distantPast
+    private var playingSince: Date?
+    /// Image figée : dernier avancement constaté de la lecture
+    private var lastTime: Int32 = 0
+    private var lastMove = Date()
+    private var moves = 0
+    private var stallRestarts: [Date] = []
 
     init(url: URL, resumeKey: String? = nil, startAt: Double? = nil, muted: Bool = false, item: PlayItem? = nil) {
         self.resumeKey = resumeKey
@@ -84,9 +130,16 @@ final class VLCController: ObservableObject {
         // Zapping : on laisse l'ancienne chaîne se fermer, et seule celle où l'on s'arrête est ouverte
         Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(400))
+            // La chaîne précédente doit être vraiment arrêtée (3 s au plus)
+            var waits = 0
+            while VLCReaper.busy, waits < 30 {
+                waits += 1
+                try? await Task.sleep(for: .milliseconds(100))
+            }
             guard let self, !self.closed else { return }
             let player = self.player
-            Self.queue.async { player.play() }
+            Journal.log("VLC ouvre \(self.item?.title ?? "une vidéo")")
+            VLCReaper.queue.async { player.play() }
             self.startedAt = Date()
             self.launched = true
         }
@@ -100,13 +153,13 @@ final class VLCController: ObservableObject {
     }
 
     func shutdown() {
+        guard !closed else { return }
         saveProgress()
         poll?.cancel()
         poll = nil
         closed = true
-        // Fermer un flux peut prendre plusieurs secondes : hors de l'écran, sinon l'appli se fige
-        let player = self.player
-        Self.queue.async { player.stop() }
+        Journal.log("VLC ferme \(item?.title ?? "une vidéo")")
+        VLCReaper.close(player)
     }
 
     func togglePlay() {
@@ -115,6 +168,7 @@ final class VLCController: ObservableObject {
             player.pause()
         } else {
             userPaused = false
+            lastMove = Date()
             player.play()
         }
         refresh()
@@ -140,13 +194,58 @@ final class VLCController: ObservableObject {
 
     /// Ferme et rouvre le flux sans bloquer l'écran
     private func restart() {
+        guard !restarting, !closed else { return }
+        restarting = true
+        moves = 0
+        playingSince = nil
         let player = self.player
-        Self.queue.async { player.stop(); player.play() }
+        Journal.log("VLC relance le flux")
+        VLCReaper.queue.async { player.stop() }
+        Task { [weak self] in
+            // L'arrêt est différé : relancer trop tôt ne ferait rien, ou ouvrirait deux connexions
+            for _ in 0..<30 {
+                try? await Task.sleep(for: .milliseconds(100))
+                if player.state == .stopped { break }
+            }
+            guard let self, !self.closed else { return }
+            VLCReaper.queue.async { player.play() }
+            try? await Task.sleep(for: .seconds(1))
+            self.lastMove = Date()
+            self.restarting = false
+        }
+    }
+
+    /// Direct dont l'image est figée alors que VLC se croit en lecture : on relance le flux.
+    /// Relances espacées et limitées, pour ne pas saturer les connexions de l'abonnement.
+    private func checkStall() {
+        let now = Date()
+        let time = player.time.intValue
+        if time != lastTime {
+            lastTime = time
+            lastMove = now
+            moves += 1
+            return
+        }
+        guard moves >= 4 || !stallRestarts.isEmpty, !userPaused, now.timeIntervalSince(lastMove) > 10 else { return }
+        stallRestarts.removeAll { now.timeIntervalSince($0) > 600 }
+        guard stallRestarts.count < 3, now.timeIntervalSince(stallRestarts.last ?? .distantPast) > 45 else { return }
+        stallRestarts.append(now)
+        Journal.log("Image figée")
+        restart()
+    }
+
+    /// Ne prévient l'écran que si la valeur change : sinon tout était redessiné deux fois par seconde
+    private func put<T: Equatable>(_ path: ReferenceWritableKeyPath<VLCController, T>, _ value: T) {
+        if self[keyPath: path] != value { self[keyPath: path] = value }
     }
 
     private func refresh() {
         guard launched, !closed else { return }
-        isPlaying = player.isPlaying
+        if restarting {
+            put(\.buffering, true)
+            return
+        }
+        put(\.isPlaying, player.isPlaying)
 
         // Reprise : on se place au bon endroit dès que la lecture a démarré
         if let start = pendingStart, player.isPlaying {
@@ -155,21 +254,39 @@ final class VLCController: ObservableObject {
         }
         ticks += 1
         if ticks % 10 == 0 { saveProgress() }
+        if ticks % 120 == 0 { Journal.log("Lecture en cours") }
         // Le son n'est réglable qu'une fois la lecture lancée : on réapplique le choix
         if wantsMuted, let audio = player.audio, audio.volume != 0 { audio.volume = 0 }
 
         let isLive = (player.media?.length.intValue ?? 0) <= 0
-        if player.isPlaying { reconnects = 0; everPlayed = true }
+        if player.isPlaying {
+            everPlayed = true
+            if playingSince == nil { playingSince = Date() }
+            // Essais remis à zéro seulement après une minute sans coupure
+            if let since = playingSince, Date().timeIntervalSince(since) > 60 { reconnects = 0 }
+        } else {
+            playingSince = nil
+        }
+        if isLive && everPlayed { checkStall() }
+        if restarting { return }
         let dropped = player.state == .error || player.state == .ended || (player.state == .stopped && everPlayed)
 
         if isLive && dropped && !userPaused && reconnects < (everPlayed ? 5 : 1) {
             // Direct coupé : on se reconnecte tout seul (5 essais)
-            if Date().timeIntervalSince(lastReconnect) > 3 {
+            // De plus en plus espacés : 3 s, 8 s, 13 s…
+            if Date().timeIntervalSince(lastReconnect) > 3 + Double(reconnects) * 5 {
                 reconnects += 1
                 lastReconnect = Date()
                 restart()
             }
-            buffering = true
+            put(\.buffering, true)
+            return
+        }
+
+        // Toutes les reconnexions ont échoué : message clair, ou autre format de la chaîne
+        if isLive && dropped && !userPaused && everPlayed {
+            put(\.failed, true)
+            put(\.buffering, false)
             return
         }
 
@@ -180,8 +297,9 @@ final class VLCController: ObservableObject {
             // Direct : on abandonne plus vite pour essayer l'autre format de la chaîne
             let (retryAt, giveUpAt): (TimeInterval, TimeInterval) = isLive ? (7, 14) : (12, 25)
             if waited > giveUpAt {
-                failed = true
-                buffering = false
+                if !failed { Journal.log("Ne démarre pas") }
+                put(\.failed, true)
+                put(\.buffering, false)
                 return
             }
             if waited > retryAt && !startRetried {
@@ -194,29 +312,31 @@ final class VLCController: ObservableObject {
         case .paused where isLive && !userPaused:
             player.play()
         case .error:
-            failed = true
-            buffering = false
+            put(\.failed, true)
+            put(\.buffering, false)
         case .ended:
-            ended = true
-            buffering = false
+            put(\.ended, true)
+            put(\.buffering, false)
         case .opening, .buffering:
-            buffering = !player.isPlaying
+            put(\.buffering, !player.isPlaying)
         default:
-            buffering = false
+            put(\.buffering, false)
         }
 
         let length = player.media?.length.intValue ?? 0
-        hasLength = length > 0
+        put(\.hasLength, length > 0)
         if hasLength {
-            position = Double(player.position)
-            lengthText = Self.format(length)
+            put(\.position, Double(player.position))
+            put(\.lengthText, Self.format(length))
+            put(\.timeText, Self.format(player.time.intValue))
         }
-        timeText = Self.format(player.time.intValue)
 
-        audioTracks = Self.tracks(names: player.audioTrackNames, ids: player.audioTrackIndexes)
-        subtitles = Self.tracks(names: player.videoSubTitlesNames, ids: player.videoSubTitlesIndexes)
-        currentAudio = player.currentAudioTrackIndex
-        currentSubtitle = player.currentVideoSubTitleIndex
+        // Langues et sous-titres : toutes les 2 secondes suffisent
+        guard ticks % 4 == 1 else { return }
+        put(\.audioTracks, Self.tracks(names: player.audioTrackNames, ids: player.audioTrackIndexes))
+        put(\.subtitles, Self.tracks(names: player.videoSubTitlesNames, ids: player.videoSubTitlesIndexes))
+        put(\.currentAudio, player.currentAudioTrackIndex)
+        put(\.currentSubtitle, player.currentVideoSubTitleIndex)
     }
 
     private static func tracks(names: [Any]?, ids: [Any]?) -> [MediaTrack] {

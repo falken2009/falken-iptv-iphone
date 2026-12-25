@@ -61,6 +61,7 @@ nonisolated final class XMLTVParser: NSObject, XMLParserDelegate {
     private var channelID: String?
     private let from: Date
     private let to: Date
+    private let descFrom = Date().addingTimeInterval(-6 * 3600)
 
     private var result: [String: [Programme]] = [:]
     private var channel: String?
@@ -91,7 +92,9 @@ nonisolated final class XMLTVParser: NSObject, XMLParserDelegate {
     }
 
     func parse(_ fileURL: URL) -> [String: [Programme]] {
-        guard let parser = XMLParser(contentsOf: fileURL) else { return [:] }
+        // Lecture au fil de l'eau : « contentsOf » chargeait tout le fichier en mémoire
+        guard let stream = InputStream(url: fileURL) else { return [:] }
+        let parser = XMLParser(stream: stream)
         parser.delegate = self
         parser.parse()
         for key in result.keys {
@@ -128,7 +131,8 @@ nonisolated final class XMLTVParser: NSObject, XMLParserDelegate {
                let s = date(attributeDict["start"]),
                let e = date(attributeDict["stop"]),
                e > from, s < to {
-                channel = ch
+                // Un seul exemplaire du nom en mémoire pour tous les programmes de la chaîne
+                channel = wanted.firstIndex(of: ch).map { wanted[$0] } ?? ch
                 start = s
                 stop = e
                 title = nil
@@ -173,7 +177,8 @@ nonisolated final class XMLTVParser: NSObject, XMLParserDelegate {
         case "programme":
             if let ch = channel, let s = start, let e = stop {
                 let t = (title?.isEmpty == false) ? title! : "Programme"
-                let d = (desc?.isEmpty == false) ? desc : nil
+                // Résumé gardé seulement pour les programmes récents ou à venir, et raccourci
+                let d = (desc?.isEmpty == false && e > descFrom) ? desc.map { String($0.prefix(400)) } : nil
                 result[ch, default: []].append(Programme(channel: ch, title: t, desc: d, start: s, stop: e))
             }
             channel = nil
@@ -229,15 +234,66 @@ final class EPGStore: ObservableObject {
     init() {
         customURL = defaults.string(forKey: "epgCustomURL") ?? ""
         lastUpdate = defaults.object(forKey: "epgLastUpdate") as? Date
-        if let data = try? Data(contentsOf: cacheURL),
-           let cached = try? JSONDecoder().decode([String: [Programme]].self, from: data) {
-            programmes = cached
-        }
-        if let data = try? Data(contentsOf: namesURL),
-           let cached = try? JSONDecoder().decode([String: String].self, from: data) {
-            names = cached
-        }
         Self.shared = self
+        // Hors de l'écran : un gros guide figeait le lancement
+        let guide = cacheURL, noms = namesURL
+        restoring = Task { [weak self] in
+            let (p, n) = await Task.detached(priority: .userInitiated) { EPGStore.read(guide: guide, names: noms) }.value
+            guard let self, self.programmes.isEmpty else { return }
+            self.programmes = p
+            self.names = n
+            Journal.log("Guide : \(p.values.reduce(0) { $0 + $1.count }) programmes")
+        }
+    }
+
+    private var restoring: Task<Void, Never>?
+    /// Au-delà, l'iPhone manque de mémoire et ferme l'appli
+    nonisolated static let maxProgrammes = 120_000
+
+    nonisolated private static func read(guide: URL, names: URL) -> ([String: [Programme]], [String: String]) {
+        // Fichier démesuré laissé par une ancienne version : le relire pourrait refermer l'appli
+        let size = (try? guide.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        if size > 60_000_000 {
+            try? FileManager.default.removeItem(at: guide)
+            return ([:], [:])
+        }
+        let p = (try? Data(contentsOf: guide)).flatMap { try? JSONDecoder().decode([String: [Programme]].self, from: $0) } ?? [:]
+        let n = (try? Data(contentsOf: names)).flatMap { try? JSONDecoder().decode([String: String].self, from: $0) } ?? [:]
+        return (trimmed(p), n)
+    }
+
+    /// Allège le guide : pas de résumé pour le passé, et historique réduit s'il y a trop de programmes
+    nonisolated static func trimmed(_ all: [String: [Programme]]) -> [String: [Programme]] {
+        let now = Date()
+        var out = all.mapValues { list in
+            list.map { p in
+                p.desc != nil && p.stop < now.addingTimeInterval(-6 * 3600)
+                    ? Programme(channel: p.channel, title: p.title, desc: nil, start: p.start, stop: p.stop) : p
+            }
+        }
+        for days in [5.0, 3.0, 1.0, 0.0] {
+            guard out.values.reduce(0, { $0 + $1.count }) > maxProgrammes else { break }
+            let limit = now.addingTimeInterval(-days * 86_400)
+            out = out.mapValues { $0.filter { $0.stop > limit } }.filter { !$0.value.isEmpty }
+        }
+        return out
+    }
+
+    /// Ajoute les programmes passés déjà connus (replay), allège le tout et l'enregistre
+    nonisolated private static func finish(fresh: [String: [Programme]], old: [String: [Programme]], from limit: Date,
+                                           names: [String: String], guide: URL, namesFile: URL) -> [String: [Programme]] {
+        var all = fresh
+        for (k, list) in old {
+            let kept = list.filter { $0.stop > limit }
+            guard !kept.isEmpty else { continue }
+            let new = all[k] ?? []
+            let starts = Set(new.map(\.start))
+            all[k] = (kept.filter { !starts.contains($0.start) } + new).sorted { $0.start < $1.start }
+        }
+        let result = trimmed(all)
+        try? JSONEncoder().encode(result).write(to: guide)
+        try? JSONEncoder().encode(names).write(to: namesFile)
+        return result
     }
 
     func current(for channel: Channel, at date: Date = .now) -> Programme? {
@@ -258,11 +314,13 @@ final class EPGStore: ObservableObject {
 
     /// Mise à jour automatique au démarrage, au plus toutes les 6 heures
     func refreshIfNeeded(store: PlaylistStore) async {
+        await restoring?.value
         if let last = lastUpdate, Date().timeIntervalSince(last) < 6 * 3600, !programmes.isEmpty { return }
         await reload(store: store, manual: false)
     }
 
     func reload(store: PlaylistStore, manual: Bool = true) async {
+        await restoring?.value
         guard !isLoading else { return }
         errorMessage = nil
 
@@ -330,23 +388,18 @@ final class EPGStore: ObservableObject {
         }
 
         // Historique : les programmes passés déjà connus restent (replay des jours précédents)
-        let limit = from
-        var withHistory = merged
-        for (k, old) in programmes {
-            let kept = old.filter { $0.stop > limit }
-            guard !kept.isEmpty else { continue }
-            let fresh = withHistory[k] ?? []
-            let starts = Set(fresh.map(\.start))
-            withHistory[k] = (kept.filter { !starts.contains($0.start) } + fresh).sorted { $0.start < $1.start }
-        }
         for (k, v) in names where mergedNames[k] == nil { mergedNames[k] = v }
 
-        programmes = withHistory
+        // Hors de l'écran : réunir et enregistrer un gros guide figeait la lecture
+        let fresh = merged, old = programmes, allNames = mergedNames
+        let guide = cacheURL, namesFile = namesURL
+        programmes = await Task.detached(priority: .utility) {
+            EPGStore.finish(fresh: fresh, old: old, from: from, names: allNames, guide: guide, namesFile: namesFile)
+        }.value
         names = mergedNames
+        Journal.log("Guide à jour : \(programmes.values.reduce(0) { $0 + $1.count }) programmes")
         sourceLabel = used.joined(separator: " + ")
         lastUpdate = .now
         defaults.set(lastUpdate, forKey: "epgLastUpdate")
-        try? JSONEncoder().encode(withHistory).write(to: cacheURL)
-        try? JSONEncoder().encode(mergedNames).write(to: namesURL)
     }
 }
